@@ -27,11 +27,15 @@ hidden = (
     + [
         "app.server",
         "app.jobs",
+        "app.model_manager",
         "app.platform_paths",
         "pipeline.kippi_vectorize",
         "pipeline.obj_facade_renderer",
         "pipeline.vlm_reviewer",
         "pipeline.qc_and_height",
+        "pipeline.dual_field_fpn",
+        "timm",
+        "torch",
     ]
 )
 

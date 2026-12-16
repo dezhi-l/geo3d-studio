@@ -20,7 +20,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install timm pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
       - name: Run unit tests
         run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
       - name: Build Windows onedir bundle
@@ -51,7 +52,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
+          pip install torch timm pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
       - name: Run unit tests
         run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
       - name: Build macOS .app bundle
@@ -74,23 +75,34 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release_assets
           merge-multiple: true
-      - name: Generate manifest.json with SHA256
+      - name: Attach decoupled model weights & generate manifest.json with SHA256
         run: |
+          for f in weights/v81_slim_kippi_joint.pt weights/spt_modelA_final_9plus4_tin_city_0825.pt; do
+            [ -f "$f" ] && cp "$f" release_assets/
+          done
           python3 - <<'EOF'
           import hashlib, json, os
           from pathlib import Path
           ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
-          assets = {}
+          assets, models = {}, {}
           for p in sorted(Path("release_assets").glob("*")):
+              if p.name == "manifest.json":
+                  continue
               h = hashlib.sha256(p.read_bytes()).hexdigest()
-              assets[p.name] = {"sha256": h, "size_mb": round(p.stat().st_size / 1e6, 2)}
+              entry = {"sha256": h, "size_mb": round(p.stat().st_size / 1e6, 2)}
+              if p.suffix == ".pt":
+                  models[p.name] = entry
+              else:
+                  assets[p.name] = entry
           Path("release_assets/manifest.json").write_text(json.dumps({
               "latest_version": ver,
-              "assets": assets,
+              "installers": assets,
+              "models": models,
           }, indent=2))
           EOF
       - name: Create GitHub Release

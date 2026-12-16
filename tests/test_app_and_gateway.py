@@ -32,6 +32,9 @@ def test_workbench_endpoints():
     r_jobs = c.get("/api/jobs")
     assert r_jobs.status_code == 200 and isinstance(r_jobs.json()["jobs"], list)
 
+    r_models = c.get("/api/models")
+    assert r_models.status_code == 200 and len(r_models.json()["models"]) >= 2
+
 
 def test_cloud_gateway_auth_and_manifest():
     c = TestClient(gateway_app)

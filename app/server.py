@@ -28,6 +28,7 @@ from pydantic import BaseModel
 from shapely.strtree import STRtree
 
 from app.jobs import JobManager, JobSpec
+from app.model_manager import download_model_weight, list_models_status
 from app.platform_paths import (
     APP_NAME,
     APP_VERSION,
@@ -119,7 +120,28 @@ def api_system() -> dict[str, Any]:
         "env": detect_compute_device(),
         "update": check_remote_update_manifest(),
         "dataset": STATE.gpkg_path.name,
+        "models": list_models_status(),
     }
+
+
+@app.get("/api/models")
+def api_models() -> dict[str, Any]:
+    return {"models": list_models_status()}
+
+
+@app.post("/api/models/sync")
+def api_sync_models() -> dict[str, Any]:
+    results = []
+    for m in list_models_status():
+        if m["ready"]:
+            results.append({"filename": m["filename"], "status": "already_ready"})
+            continue
+        try:
+            p = download_model_weight(m["filename"])
+            results.append({"filename": m["filename"], "status": "downloaded", "path": str(p)})
+        except Exception as exc:
+            results.append({"filename": m["filename"], "status": "error", "error": str(exc)[:160]})
+    return {"results": results, "models": list_models_status()}
 
 
 @app.get("/api/buildings")

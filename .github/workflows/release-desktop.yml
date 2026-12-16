@@ -1,0 +1,94 @@
+name: Release Cross-Platform Desktop (Win .exe + macOS .dmg)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless shapely geopandas laspy[lazrs] pywebview pytest
+      - name: Run unit tests
+        run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
+      - name: Build Windows onedir bundle
+        run: pyinstaller packaging/citydino3d.spec --noconfirm --clean
+      - name: Build Inno Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          if (-not $ver) { $ver = "0.9.0-beta" }
+          iscc /DMyAppVersion=$ver packaging\installer_win.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/CityDino3D_Win_x64_*_Setup.exe
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless shapely geopandas laspy[lazrs] pywebview pytest
+      - name: Run unit tests
+        run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
+      - name: Build macOS .app bundle
+        run: pyinstaller packaging/citydino3d.spec --noconfirm --clean
+      - name: Package macOS .dmg
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          [ -z "$VER" ] && VER="0.9.0-beta"
+          mkdir -p dist/dmg_stage
+          cp -R dist/CityDino3D.app dist/dmg_stage/
+          ln -s /Applications dist/dmg_stage/Applications
+          hdiutil create -volname "CityDino3D" -srcfolder dist/dmg_stage -ov -format UDZO "dist/CityDino3D_macOS_arm64_v${VER}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/CityDino3D_macOS_arm64_*.dmg
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - name: Generate manifest.json with SHA256
+        run: |
+          python3 - <<'EOF'
+          import hashlib, json, os
+          from pathlib import Path
+          ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          assets = {}
+          for p in sorted(Path("release_assets").glob("*")):
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              assets[p.name] = {"sha256": h, "size_mb": round(p.stat().st_size / 1e6, 2)}
+          Path("release_assets/manifest.json").write_text(json.dumps({
+              "latest_version": ver,
+              "assets": assets,
+          }, indent=2))
+          EOF
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*

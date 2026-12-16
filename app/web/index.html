@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CityDino3D — 跨平台三维建筑质检与层高工作台</title>
+<style>
+  :root { --bg:#0f141c; --panel:#161e29; --card:#1d2736; --border:#2b394d; --text:#e6edf5; --muted:#8ea0b5; --accent:#3b82f6; --green:#10b981; --amber:#f59e0b; --red:#ef4444; }
+  * { box-sizing:border-box; margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+  body { background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+  header { height:52px; background:var(--panel); border-bottom:1px solid var(--border); padding:0 16px; display:flex; align-items:center; justify-content:space-between; }
+  header h1 { font-size:15px; font-weight:700; display:flex; align-items:center; gap:8px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#1e293b; color:#93c5fd; border:1px solid #334155; }
+  .toolbar { display:flex; gap:8px; align-items:center; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--border); padding:6px 12px; border-radius:6px; font-size:12px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  main { flex:1; display:flex; overflow:hidden; }
+  #sidebar { width:260px; background:var(--panel); border-right:1px solid var(--border); padding:14px; display:flex; flex-direction:column; gap:12px; overflow-y:auto; }
+  .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .stat-box { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px; }
+  .stat-box .k { font-size:11px; color:var(--muted); }
+  .stat-box .v { font-size:18px; font-weight:700; margin-top:2px; }
+  #map-wrap { flex:1; position:relative; background:#0b1017; overflow:hidden; }
+  canvas { width:100%; height:100%; display:block; cursor:grab; }
+  canvas:active { cursor:grabbing; }
+  .legend { position:absolute; bottom:14px; left:14px; background:rgba(22,30,41,0.92); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:12px; display:flex; gap:12px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:5px; }
+  #inspector { width:440px; background:var(--panel); border-left:1px solid var(--border); padding:14px; display:flex; flex-direction:column; gap:10px; overflow-y:auto; }
+  #preview-img { width:100%; border-radius:8px; border:1px solid var(--border); background:#0b1017; min-height:170px; object-fit:contain; }
+  .kv { display:flex; justify-content:space-between; font-size:13px; padding:5px 0; border-bottom:1px solid #222e3f; }
+  .kv span:first-child { color:var(--muted); }
+  .edit-row { display:flex; gap:8px; align-items:center; margin-top:6px; }
+  input, select { background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }
+  .hint { font-size:12px; color:var(--muted); line-height:1.5; }
+  .modal-bg { display:none; position:fixed; inset:0; background:rgba(0,0,0,0.68); align-items:center; justify-content:center; z-index:50; }
+  .modal-bg.open { display:flex; }
+  .modal { width:520px; max-width:92vw; background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:18px; display:flex; flex-direction:column; gap:10px; }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field label { font-size:12px; color:var(--muted); }
+  .field input, .field select { width:100%; }
+  .job-card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:8px; display:flex; flex-direction:column; gap:5px; font-size:12px; }
+  .pbar { height:6px; background:#0b1017; border-radius:999px; overflow:hidden; }
+  .pbar > div { height:100%; background:var(--accent); transition:width 0.3s; }
+  .log-mini { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10.5px; color:#94a3b8; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CityDino3D <span class="badge" id="ver-badge">loading...</span><span class="badge" id="gpu-badge">GPU</span></h1>
+  <div class="toolbar">
+    <button class="primary" onclick="openJobModal()">+ 新建提取任务</button>
+    <select id="color-mode">
+      <option value="qc">按 VLM 质检着色</option>
+      <option value="floors">按建筑层数着色</option>
+    </select>
+    <button onclick="resetView()">重置视角</button>
+    <button onclick="window.location='/api/diagnostics/zip'">导出诊断日志包 (.zip)</button>
+  </div>
+</header>
+<main>
+  <aside id="sidebar">
+    <div style="font-size:12px;color:var(--muted)">当前数据集</div>
+    <div id="ds-name" style="font-size:13px;font-weight:600;word-break:break-all">-</div>
+    <div class="stat-grid">
+      <div class="stat-box"><div class="k">总建筑</div><div class="v" id="st-total">0</div></div>
+      <div class="stat-box"><div class="k" style="color:var(--green)">VLM PASS</div><div class="v" id="st-pass">0</div></div>
+      <div class="stat-box"><div class="k" style="color:var(--amber)">需修图</div><div class="v" id="st-fix">0</div></div>
+      <div class="stat-box"><div class="k" style="color:var(--red)">误检驳回</div><div class="v" id="st-rej">0</div></div>
+    </div>
+    <div class="stat-box">
+      <div class="k">中位层高 (H / 层数)</div>
+      <div class="v" id="st-fh">-</div>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">后台任务队列（实时进度）</div>
+    <div id="job-list" style="display:flex;flex-direction:column;gap:6px;"><div class="hint">暂无运行中任务</div></div>
+    <div style="font-size:12px;color:var(--muted);margin-top:4px">异常 / 重点复核队列</div>
+    <div id="flag-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+  </aside>
+
+  <section id="map-wrap">
+    <canvas id="map"></canvas>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--green)"></i>PASS</span>
+      <span><i class="dot" style="background:var(--amber)"></i>MANUAL_FIX</span>
+      <span><i class="dot" style="background:var(--red)"></i>REJECT</span>
+      <span style="color:var(--muted)">滚轮缩放 · 拖拽平移 · 点击任意建筑看 OBJ 立面</span>
+    </div>
+  </section>
+
+  <aside id="inspector">
+    <div style="font-size:14px;font-weight:700" id="ins-title">点击地图中的任意建筑查看详情</div>
+    <div id="preview-loading" style="display:none;font-size:12px;color:#93c5fd;padding:8px;background:#1d2736;border-radius:6px">⏳ 正在从 3D OBJ 实时渲染双面优选立面图...</div>
+    <img id="preview-img" alt="DOM + OBJ Facade Preview" style="display:none" />
+    <div id="ins-body" class="hint">左侧已自动加载 VLM 复核结果。点击建筑后将实时从 3D OBJ 渲染双面优选立面图，并支持一键修正层数与质检状态写回 GPKG。</div>
+    <div id="ins-edit" style="display:none;margin-top:8px;padding-top:10px;border-top:1px solid var(--border)">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:6px">人工一键复核（即时写回 GPKG）</div>
+      <div class="edit-row">
+        <select id="ed-action"><option value="PASS">PASS</option><option value="MANUAL_FIX">MANUAL_FIX</option><option value="REJECT">REJECT</option></select>
+        <input id="ed-floors" type="number" min="0" max="80" style="width:78px" placeholder="层数" />
+        <button class="primary" onclick="saveOverride()">保存修正</button>
+      </div>
+      <div id="save-msg" style="font-size:12px;color:var(--green);margin-top:6px"></div>
+    </div>
+  </aside>
+</main>
+
+<div id="job-modal" class="modal-bg">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <b>新建提取与 VLM 质检任务</b>
+      <button onclick="closeJobModal()">关闭</button>
+    </div>
+    <div class="field">
+      <label>快捷场景预设（或选择自定义路径）</label>
+      <select id="j-preset" onchange="applyPreset()">
+        <option value="city">City（高密城市场景 + OBJ 双面立面 + VLM）</option>
+        <option value="0825-1">0825-1（高密农村场景）</option>
+        <option value="500-2">500-2 / XWQ_027（稀疏点云专用权重）</option>
+        <option value="custom">自定义本地点云 / DOM / OBJ 目录</option>
+      </select>
+    </div>
+    <div class="field"><label>点云目录 / 文件路径 (.las / .laz)</label><input id="j-lidar" placeholder="/path/to/lidar" /></div>
+    <div class="field"><label>DOM 正射影像路径 (.tif)</label><input id="j-dom" placeholder="/path/to/dom.tif" /></div>
+    <div class="field"><label>OBJ 实景模型目录（可选，用于渲染端正立面数窗户）</label><input id="j-obj" placeholder="/path/to/obj_tiles" /></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="field"><label>提取权重档位</label><select id="j-weight"><option value="joint">高密城/农通用 (v8.1 Joint)</option><option value="5002">稀疏点云专用 (v8.1 500-2)</option></select></div>
+      <div class="field"><label>VLM 复核数量上限 (0=全量)</label><input id="j-limit" type="number" value="50" min="0" /></div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;font-size:12px">
+      <label style="display:flex;gap:6px;align-items:center"><input id="j-vlm" type="checkbox" checked style="width:auto" /> 启用 OBJ 立面 + VLM 复核与层高计算</label>
+    </div>
+    <div class="field"><label>VLM 网关地址（留空使用环境变量）</label><input id="j-url" placeholder="https://.../compatible-mode/v1" /></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+      <div class="field"><label>VLM 模型名</label><input id="j-model" value="qwen3-vl-plus" /></div>
+      <div class="field"><label>API Key / License Token（留空读环境）</label><input id="j-key" type="password" placeholder="sk-..." /></div>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px">
+      <button onclick="closeJobModal()">取消</button>
+      <button class="primary" onclick="submitJob()">一键启动后台执行</button>
+    </div>
+  </div>
+</div>
+<script>
+let DATA = { bounds:[0,0,1,1], buildings:[] };
+let selectedId = null;
+let view = { cx:0, cy:0, scale:1 };
+const canvas = document.getElementById("map");
+const ctx = canvas.getContext("2d");
+
+async function init() {
+  const sys = await (await fetch("/api/system")).json();
+  document.getElementById("ver-badge").textContent = "v" + sys.env.app_version;
+  document.getElementById("gpu-badge").textContent = sys.env.gpu_name;
+  document.getElementById("ds-name").textContent = sys.dataset;
+
+  DATA = await (await fetch("/api/buildings")).json();
+  updateStats();
+  resize();
+  resetView();
+}
+
+function updateStats() {
+  const bs = DATA.buildings;
+  document.getElementById("st-total").textContent = bs.length;
+  document.getElementById("st-pass").textContent = bs.filter(b => b.qc_action === "PASS").length;
+  document.getElementById("st-fix").textContent = bs.filter(b => b.qc_action === "MANUAL_FIX").length;
+  document.getElementById("st-rej").textContent = bs.filter(b => b.qc_action === "REJECT").length;
+  const fhs = bs.map(b => b.floor_height_m).filter(v => v && v > 0).sort((a,b) => a - b);
+  document.getElementById("st-fh").textContent = fhs.length ? fhs[Math.floor(fhs.length/2)].toFixed(2) + " m" : "-";
+
+  const fl = document.getElementById("flag-list");
+  fl.innerHTML = "";
+  bs.filter(b => b.qc_action !== "PASS").forEach(b => {
+    const btn = document.createElement("button");
+    btn.style.textAlign = "left";
+    btn.innerHTML = `<b>#${b.id}</b> [${b.qc_action}] ${b.floors}F · ${b.vlm_geom_qc}`;
+    btn.onclick = () => selectBuilding(b.id, true);
+    fl.appendChild(btn);
+  });
+  if (!fl.children.length) fl.innerHTML = '<div class="hint">全部 PASS，暂无异常件。</div>';
+}
+
+function resize() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  canvas.width = r.width * devicePixelRatio;
+  canvas.height = r.height * devicePixelRatio;
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  draw();
+}
+window.addEventListener("resize", resize);
+
+function resetView() {
+  const [x0, y0, x1, y1] = DATA.bounds;
+  const w = canvas.clientWidth || 800, h = canvas.clientHeight || 600;
+  view.cx = 0.5 * (x0 + x1);
+  view.cy = 0.5 * (y0 + y1);
+  view.scale = 0.85 * Math.min(w / Math.max(x1 - x0, 1), h / Math.max(y1 - y0, 1));
+  draw();
+}
+
+function w2s(x, y) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  return [w / 2 + (x - view.cx) * view.scale, h / 2 - (y - view.cy) * view.scale];
+}
+function s2w(sx, sy) {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  return [view.cx + (sx - w / 2) / view.scale, view.cy - (sy - h / 2) / view.scale];
+}
+
+function bldgColor(b) {
+  const mode = document.getElementById("color-mode").value;
+  if (mode === "floors") {
+    const f = Math.min(b.floors || 0, 10);
+    const hue = 220 - f * 20;
+    return `hsl(${hue}, 80%, 52%)`;
+  }
+  if (b.qc_action === "REJECT") return "#ef4444";
+  if (b.qc_action === "MANUAL_FIX") return "#f59e0b";
+  return "#10b981";
+}
+
+function draw() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  for (const b of DATA.buildings) {
+    ctx.beginPath();
+    b.coords.forEach(([x, y], i) => {
+      const [sx, sy] = w2s(x, y);
+      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+    });
+    ctx.closePath();
+    const col = bldgColor(b);
+    ctx.fillStyle = col + (b.id === selectedId ? "99" : "44");
+    ctx.fill();
+    ctx.strokeStyle = b.id === selectedId ? "#ffffff" : col;
+    ctx.lineWidth = b.id === selectedId ? 2.5 : 1.4;
+    ctx.stroke();
+  }
+}
+
+document.getElementById("color-mode").addEventListener("change", draw);
+
+let dragging = false, lx = 0, ly = 0, downX = 0, downY = 0, moved = false;
+canvas.addEventListener("mousedown", e => { dragging = true; moved = false; lx = downX = e.clientX; ly = downY = e.clientY; });
+window.addEventListener("mouseup", () => dragging = false);
+window.addEventListener("mousemove", e => {
+  if (!dragging) return;
+  const dx = e.clientX - lx, dy = e.clientY - ly;
+  if (Math.hypot(e.clientX - downX, e.clientY - downY) > 8) moved = true;
+  lx = e.clientX; ly = e.clientY;
+  view.cx -= dx / view.scale; view.cy += dy / view.scale;
+  draw();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const f = e.deltaY < 0 ? 1.18 : 0.85;
+  view.scale *= f;
+  draw();
+}, { passive: false });
+
+function pointInPoly(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+    if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-9) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function findHitBuilding(sx, sy) {
+  const [wx, wy] = s2w(sx, sy);
+  const direct = DATA.buildings.find(b => pointInPoly(wx, wy, b.coords));
+  if (direct) return direct;
+  // Tolerance fallback: pick nearest building within 22px screen radius so small zoomed-out polygons are easy to click!
+  let best = null, bestD = 22;
+  for (const b of DATA.buildings) {
+    let cx = 0, cy = 0;
+    for (const [x, y] of b.coords) { cx += x; cy += y; }
+    cx /= b.coords.length; cy /= b.coords.length;
+    const [bx, by] = w2s(cx, cy);
+    const d = Math.hypot(bx - sx, by - sy);
+    if (d < bestD) { bestD = d; best = b; }
+  }
+  return best;
+}
+
+canvas.addEventListener("click", e => {
+  if (moved) return;
+  const r = canvas.getBoundingClientRect();
+  const hit = findHitBuilding(e.clientX - r.left, e.clientY - r.top);
+  if (hit) selectBuilding(hit.id, false);
+});
+
+function selectBuilding(id, center) {
+  const b = DATA.buildings.find(x => x.id === id);
+  if (!b) return;
+  selectedId = id;
+  if (center) {
+    const xs = b.coords.map(c => c[0]), ys = b.coords.map(c => c[1]);
+    view.cx = 0.5 * (Math.min(...xs) + Math.max(...xs));
+    view.cy = 0.5 * (Math.min(...ys) + Math.max(...ys));
+    view.scale = Math.max(view.scale, 3.0);
+  }
+  draw();
+  document.getElementById("ins-title").textContent = `建筑 #${b.id} · ${b.vlm_type} (${b.qc_action})`;
+  const img = document.getElementById("preview-img");
+  const loadEl = document.getElementById("preview-loading");
+  loadEl.style.display = "block";
+  img.style.display = "none";
+  img.onload = () => { loadEl.style.display = "none"; img.style.display = "block"; };
+  img.onerror = () => { loadEl.textContent = "立面图加载失败，请检查后端日志"; };
+  img.src = `/api/building/${b.id}/preview.jpg?t=${Date.now()}`;
+  document.getElementById("ins-body").innerHTML = `
+    <div class="kv"><span>VLM 几何校验</span><b>${b.vlm_geom_qc} (置信度 ${b.vlm_conf})</b></div>
+    <div class="kv"><span>占地面积</span><b>${b.area_m2} m²</b></div>
+    <div class="kv"><span>点云总高 / 层数</span><b>${b.height_m ?? "-"} m / ${b.floors} 层</b></div>
+    <div class="kv"><span>自动层高 (H/N)</span><b>${b.floor_height_m ? b.floor_height_m + " m" : "-"}</b></div>
+    <div class="kv"><span>绝对高程 (地面→檐口)</span><b>${b.z_ground ?? "-"}m → ${b.z_eave ?? "-"}m</b></div>
+    <div class="kv"><span>地面粘连</span><b>${b.ground_attached ? "是（影像判层）" : "否"}</b></div>
+    <div style="margin-top:8px;font-size:12px;color:#cbd5e1;background:#1d2736;padding:8px;border-radius:6px">${b.vlm_reason}</div>
+  `;
+  document.getElementById("ins-edit").style.display = "block";
+  document.getElementById("ed-action").value = b.qc_action;
+  document.getElementById("ed-floors").value = b.floors;
+  document.getElementById("save-msg").textContent = "";
+}
+
+async function saveOverride() {
+  if (!selectedId) return;
+  const qc_action = document.getElementById("ed-action").value;
+  const floors = parseInt(document.getElementById("ed-floors").value || "0", 10);
+  const res = await (await fetch(`/api/building/${selectedId}/update`, {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ qc_action, floors })
+  })).json();
+  const b = DATA.buildings.find(x => x.id === selectedId);
+  if (b) { b.qc_action = res.qc_action; b.floors = res.floors; b.floor_height_m = res.floor_height_m; }
+  updateStats();
+  selectBuilding(selectedId, false);
+  document.getElementById("save-msg").textContent = `已保存写回 GPKG（新层高: ${res.floor_height_m ?? "-"} m）`;
+}
+
+function openJobModal() {
+  try { applyPreset(); } catch (e) { console.error(e); }
+  const m = document.getElementById("job-modal");
+  if (m) { m.classList.add("open"); m.style.display = "flex"; }
+}
+function closeJobModal() {
+  const m = document.getElementById("job-modal");
+  if (m) { m.classList.remove("open"); m.style.display = "none"; }
+}
+function applyPreset() {
+  const p = document.getElementById("j-preset").value;
+  if (p === "city") {
+    document.getElementById("j-lidar").value = "/Users/daryl/Downloads/split/city/las_0.10m";
+    document.getElementById("j-dom").value = "/Users/daryl/city_dino_3d/city_topdown_0p2m.tif";
+    document.getElementById("j-obj").value = "/Users/daryl/Downloads/split/city/obj";
+    document.getElementById("j-weight").value = "joint";
+  } else if (p === "0825-1") {
+    document.getElementById("j-lidar").value = "/Users/daryl/Downloads/0825-1";
+    document.getElementById("j-dom").value = "/Users/daryl/Desktop/0825-1_dom_0p1m.tif";
+    document.getElementById("j-obj").value = "";
+    document.getElementById("j-weight").value = "joint";
+  } else if (p === "500-2") {
+    document.getElementById("j-lidar").value = "/Users/daryl/Downloads/500-2";
+    document.getElementById("j-dom").value = "/Users/daryl/Downloads/500-2/DOM/XWQ_027.tif";
+    document.getElementById("j-obj").value = "";
+    document.getElementById("j-weight").value = "5002";
+  }
+}
+
+async function submitJob() {
+  const preset = document.getElementById("j-preset").value;
+  const payload = {
+    name: `${preset} 提取与复核`,
+    scene_preset: preset,
+    weight_profile: document.getElementById("j-weight").value,
+    lidar_path: document.getElementById("j-lidar").value.trim(),
+    dom_path: document.getElementById("j-dom").value.trim(),
+    obj_dir: document.getElementById("j-obj").value.trim(),
+    enable_vlm: document.getElementById("j-vlm").checked,
+    vlm_base_url: document.getElementById("j-url").value.trim(),
+    vlm_api_key: document.getElementById("j-key").value.trim(),
+    vlm_model: document.getElementById("j-model").value.trim() || "qwen3-vl-plus",
+    vlm_limit: parseInt(document.getElementById("j-limit").value || "0", 10),
+  };
+  await fetch("/api/jobs", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload) });
+  closeJobModal();
+  refreshJobs();
+}
+
+async function loadJobResult(jid) {
+  await fetch(`/api/jobs/${jid}/load`, { method:"POST" });
+  await init();
+}
+
+async function refreshJobs() {
+  try {
+    const res = await (await fetch("/api/jobs")).json();
+    const box = document.getElementById("job-list");
+    if (!res.jobs.length) { box.innerHTML = '<div class="hint">暂无运行中任务</div>'; return; }
+    box.innerHTML = "";
+    for (const j of res.jobs) {
+      const card = document.createElement("div");
+      card.className = "job-card";
+      const lastLog = j.logs.length ? j.logs[j.logs.length - 1] : j.stage;
+      const col = j.status === "DONE" ? "var(--green)" : (j.status === "FAILED" ? "var(--red)" : "var(--accent)");
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between"><b>${j.name}</b><span style="color:${col}">${j.status} ${j.progress}%</span></div>
+        <div class="pbar"><div style="width:${j.progress}%;background:${col}"></div></div>
+        <div class="log-mini" title="${lastLog.replace(/"/g,'&quot;')}">${j.stage} · ${j.elapsed_s}s</div>
+        ${j.status === "DONE" ? `<button class="primary" style="padding:4px 8px;font-size:11px" onclick="loadJobResult('${j.job_id}')">加载结果到地图</button>` : ""}
+      `;
+      box.appendChild(card);
+    }
+  } catch (e) {}
+}
+setInterval(refreshJobs, 2000);
+init();
+refreshJobs();
+</script>
+</body>
+</html>

@@ -27,7 +27,7 @@ from shapely.geometry import Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.strtree import STRtree
 
-from pipeline.pfn_hisup_3d import RES_M
+RES_M = 0.20
 
 
 @dataclass

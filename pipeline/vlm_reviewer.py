@@ -72,6 +72,26 @@ DOM_ONLY_SYSTEM_PROMPT = """你是一名资深实景三维与大比例尺（1:50
 """
 
 
+DOM_HAG_COLORBAR_SYSTEM_PROMPT = """你是一名资深 1:500 测绘与遥感三维质检专家。
+你会收到同一目标的 **俯视三联图**：
+- 左图：RGB 正射影像（DOM 俯视图）
+- 中图：RGB 叠目标多边形（红色粗线）与邻近建筑（青色细线）
+- 右图：点云相对地面高度 HAG 高程伪彩图（右侧附带精确米级色带刻度条：黑紫=0m地面，蓝=3~6m，绿=8~12m，黄橙=15~20m，深红=25m+；白色虚线为目标轮廓）
+
+请严格结合 **DOM 纹理 + HAG 色带高度分布** 完成质检判断，只输出严格 JSON（不要多余文字）：
+{
+  "is_building": true或false（树冠/灌木/路面/停车场/鱼塘填false；若HAG呈规整高亮平顶/坡顶高台，即使是灰水泥屋顶也是真建筑填true）,
+  "building_type": "residential"|"rural_house"|"commercial"|"factory"|"shed"|"non_building",
+  "geometry_qc": "OK"|"ANGLE_BAD"|"UNDER_SEG"|"OVER_SEG"|"MERGED"|"SPLIT_ERR",
+  "qc_action": "PASS"|"MANUAL_FIX"|"REJECT"（轮廓准确且为真建筑填PASS；真建筑但存在角度畸变/欠切/过扩/粘连需修图填MANUAL_FIX；非建筑误检填REJECT）,
+  "ground_attached": true或false（底层是否紧贴山坡/高坎/台地或严重遮挡）,
+  "floors": 整数（非建筑填0；大跨度工业厂房通常1层；其余结合屋顶形态与HAG高度合理估算，建筑至少填1）,
+  "confidence": 0到1之间的小数,
+  "reason": "不超过28字的简明中文核验依据"
+}
+"""
+
+
 @dataclass
 class VLMConfig:
     base_url: str
@@ -83,6 +103,7 @@ class VLMConfig:
     max_tokens: int = 256
     workers: int = 10
     jpeg_quality: int = 88
+    use_hag_colorbar: bool = False
 
     @classmethod
     def from_env(
@@ -285,6 +306,89 @@ def render_vlm_input_bytes(
     return bytes(buf), has_facade
 
 
+def render_dom_hag_colorbar_bytes(
+    poly: Polygon,
+    neighbor_polys: list[Polygon],
+    rgb_su: np.ndarray,
+    fields: Pillar2DFields,
+    dom_res_m: float = 0.20,
+    pad_m: float = 16.0,
+    panel_px: int = 360,
+    jpeg_quality: int = 88,
+    vmax_m: float = 25.0,
+) -> bytes:
+    """Thread-safe pure-OpenCV 3-panel JPEG: `[DOM | DOM+RedPoly | Colorbar HAG (0..25m+)]`."""
+    minx, miny, maxx, maxy = poly.bounds
+    span = max(maxx - minx, maxy - miny, 14.0) + 2.0 * pad_m
+    cx, cy = 0.5 * (minx + maxx), 0.5 * (miny + maxy)
+    half = 0.5 * span
+    H_dom, W_dom = rgb_su.shape[:2]
+    c0 = max(0, int(round((cx - half - fields.x0) / dom_res_m)))
+    c1 = min(W_dom, int(round((cx + half - fields.x0) / dom_res_m)))
+    r0 = max(0, int(round((cy - half - fields.y0) / dom_res_m)))
+    r1 = min(H_dom, int(round((cy + half - fields.y0) / dom_res_m)))
+
+    if c1 - c0 < 4 or r1 - r0 < 4:
+        rgb_raw = np.zeros((panel_px, panel_px, 3), dtype=np.uint8)
+        rgb_ov = rgb_raw.copy()
+        hag_panel = rgb_raw.copy()
+    else:
+        crop = np.ascontiguousarray(rgb_su[r0:r1, c0:c1][::-1])
+        rgb_raw = cv2.resize(crop, (panel_px, panel_px), interpolation=cv2.INTER_AREA)
+        wx0, wx1 = fields.x0 + c0 * dom_res_m, fields.x0 + c1 * dom_res_m
+        wy0, wy1 = fields.y0 + r0 * dom_res_m, fields.y0 + r1 * dom_res_m
+        dw, dh = max(wx1 - wx0, 1e-6), max(wy1 - wy0, 1e-6)
+
+        def _to_px(p: Polygon) -> np.ndarray:
+            cc = np.asarray(p.exterior.coords, dtype=np.float64)
+            ux = np.round((cc[:, 0] - wx0) / dw * (panel_px - 1)).astype(np.int32)
+            uy = np.round((wy1 - cc[:, 1]) / dh * (panel_px - 1)).astype(np.int32)
+            return np.stack([ux, uy], axis=1)
+
+        rgb_ov = rgb_raw.copy()
+        for nb in neighbor_polys:
+            cv2.polylines(rgb_ov, [_to_px(nb)], True, (0, 229, 255), 1, cv2.LINE_AA)
+        cv2.polylines(rgb_ov, [_to_px(poly)], True, (255, 36, 36), 2, cv2.LINE_AA)
+
+        # HAG crop aligned to exact world extent [wx0, wx1] x [wy0, wy1]
+        hc0 = max(0, int(round((wx0 - fields.x0) / fields.res_m)))
+        hc1 = min(fields.W, int(round((wx1 - fields.x0) / fields.res_m)))
+        hr0 = max(0, int(round((wy0 - fields.y0) / fields.res_m)))
+        hr1 = min(fields.H, int(round((wy1 - fields.y0) / fields.res_m)))
+        if hc1 - hc0 >= 2 and hr1 - hr0 >= 2:
+            hag_c = np.ascontiguousarray(fields.hag_top[hr0:hr1, hc0:hc1][::-1])
+            hag_u8 = np.clip(hag_c / vmax_m * 255.0, 0.0, 255.0).astype(np.uint8)
+            hag_bgr = cv2.applyColorMap(hag_u8, cv2.COLORMAP_TURBO)
+            hag_panel = cv2.resize(cv2.cvtColor(hag_bgr, cv2.COLOR_BGR2RGB), (panel_px, panel_px), interpolation=cv2.INTER_NEAREST)
+            cv2.polylines(hag_panel, [_to_px(poly)], True, (255, 255, 255), 2, cv2.LINE_AA)
+        else:
+            hag_panel = np.zeros((panel_px, panel_px, 3), dtype=np.uint8)
+
+    # Meter colorbar (Turbo, top=25m+, bottom=0m)
+    cb_w, lbl_w = 22, 48
+    grad = np.linspace(255, 0, panel_px, dtype=np.uint8)[:, None]
+    grad_rgb = cv2.cvtColor(cv2.applyColorMap(np.repeat(grad, cb_w, axis=1), cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGB)
+    cbar_box = np.full((panel_px, cb_w + lbl_w, 3), 245, dtype=np.uint8)
+    cbar_box[:, :cb_w] = grad_rgb
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for tick_m, txt in [(25, "25m+"), (20, "20m"), (15, "15m"), (10, "10m"), (6, "6m"), (3, "3m"), (0, "0m")]:
+        ty = int(round((1.0 - tick_m / vmax_m) * (panel_px - 14))) + 11
+        cv2.line(cbar_box, (cb_w, ty - 4), (cb_w + 4, ty - 4), (30, 30, 30), 1)
+        cv2.putText(cbar_box, txt, (cb_w + 6, ty), font, 0.36, (20, 20, 20), 1, cv2.LINE_AA)
+
+    sep = np.full((panel_px, 4, 3), 255, dtype=np.uint8)
+    body = np.hstack([rgb_raw, sep, rgb_ov, sep, hag_panel, cbar_box])
+    hdr = np.full((26, body.shape[1], 3), 24, dtype=np.uint8)
+    cv2.putText(hdr, "1. Top-Down RGB DOM", (10, 18), font, 0.50, (255, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(hdr, "2. Target (Red) + Neighbors", (panel_px + 14, 18), font, 0.50, (255, 220, 220), 1, cv2.LINE_AA)
+    cv2.putText(hdr, "3. LiDAR HAG Elevation (m)", (2 * panel_px + 18, 18), font, 0.50, (180, 240, 255), 1, cv2.LINE_AA)
+    canvas = np.vstack([hdr, body])
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
+    if not ok:
+        raise RuntimeError("Failed to encode DOM+HAG VLM input JPEG")
+    return bytes(buf)
+
+
 def parse_vlm_json(text: str) -> dict[str, Any]:
     """Robustly parse JSON object from VLM response (handles markdown code fences)."""
     cleaned = text.strip()
@@ -320,6 +424,7 @@ def call_vlm_single(
     stats: dict[str, Any],
     cfg: VLMConfig,
     has_facade: bool = True,
+    use_hag_colorbar: bool = False,
 ) -> dict[str, Any]:
     """Call OpenAI-compatible Chat Completions Vision API for a single building."""
     if not cfg.api_key:
@@ -327,16 +432,25 @@ def call_vlm_single(
 
     b64 = base64.b64encode(jpeg_bytes).decode("ascii")
     h_str = f"{stats['height_m']:.2f}m" if np.isfinite(stats["height_m"]) else "缺失"
-    sys_prompt = FACADE_SYSTEM_PROMPT if has_facade else DOM_ONLY_SYSTEM_PROMPT
-    user_text = (
-        f"目标建筑 ID=#{bldg_id} | 占地面积={stats['area_m2']:.1f}m² | 点云总檐口高={h_str}。"
-        + ("请结合左图DOM轮廓与右图OBJ立面窗户排数完成校验并输出严格JSON。" if has_facade else "请结合双图完成校验并输出严格JSON。")
-    )
+    hr_str = f"{stats['ridge_height_m']:.2f}m" if np.isfinite(stats.get("ridge_height_m", np.nan)) else h_str
+    if has_facade:
+        sys_prompt = FACADE_SYSTEM_PROMPT
+        user_text = f"目标建筑 ID=#{bldg_id} | 占地面积={stats['area_m2']:.1f}m² | 点云总檐口高={h_str}。请结合左图DOM轮廓与右图OBJ立面窗户排数完成校验并输出严格JSON。"
+    elif use_hag_colorbar:
+        sys_prompt = DOM_HAG_COLORBAR_SYSTEM_PROMPT
+        user_text = f"目标建筑 ID=#{bldg_id} | 占地面积={stats['area_m2']:.1f}m² | 点云檐口HAG={h_str}，屋脊HAG={hr_str}。请结合俯视DOM与带刻度HAG高程图输出严格JSON。"
+    else:
+        sys_prompt = DOM_ONLY_SYSTEM_PROMPT
+        user_text = f"目标建筑 ID=#{bldg_id} | 占地面积={stats['area_m2']:.1f}m² | 点云总檐口高={h_str}。请结合双图完成校验并输出严格JSON。"
+
+    is_reasoning = any(tok in cfg.model.lower() for tok in ("deepseek", "r1", "reasoner"))
+    max_tok = max(int(cfg.max_tokens), 2048) if is_reasoning else int(cfg.max_tokens)
+    req_timeout = max(float(cfg.timeout_s), 90.0) if is_reasoning else float(cfg.timeout_s)
 
     payload = {
         "model": cfg.model,
         "temperature": cfg.temperature,
-        "max_tokens": cfg.max_tokens,
+        "max_tokens": max_tok,
         "messages": [
             {"role": "system", "content": sys_prompt},
             {
@@ -354,11 +468,13 @@ def call_vlm_single(
     last_err: Exception | None = None
     for attempt in range(1, cfg.max_retries + 1):
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=cfg.timeout_s)
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=req_timeout)
             if resp.status_code in (429, 500, 502, 503, 504):
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
             resp.raise_for_status()
-            parsed = parse_vlm_json(resp.json()["choices"][0]["message"]["content"])
+            msg = resp.json()["choices"][0]["message"]
+            txt = msg.get("content") or msg.get("reasoning_content") or ""
+            parsed = parse_vlm_json(txt)
             parsed["used_facade"] = bool(has_facade)
             parsed["vlm_error"] = ""
             return parsed
@@ -439,12 +555,20 @@ def review_buildings_with_vlm(
         bldg_id = i + 1
         poly = polys[i]
         nbs = [polys[int(j)] for j in tree.query(poly.buffer(15.0)) if int(j) != i] if tree else []
-        jpg, has_fac = render_vlm_input_bytes(
-            poly, nbs, rgb_su, fields, all_stats[i], dom_res_m=dom_res_m,
-            tile_cache=tile_cache, neighbor_tree=tree, all_polys=polys, self_idx=i,
-            jpeg_quality=cfg.jpeg_quality,
+        if tile_cache is None and cfg.use_hag_colorbar:
+            jpg = render_dom_hag_colorbar_bytes(
+                poly, nbs, rgb_su, fields, dom_res_m=dom_res_m, jpeg_quality=cfg.jpeg_quality
+            )
+            has_fac = False
+        else:
+            jpg, has_fac = render_vlm_input_bytes(
+                poly, nbs, rgb_su, fields, all_stats[i], dom_res_m=dom_res_m,
+                tile_cache=tile_cache, neighbor_tree=tree, all_polys=polys, self_idx=i,
+                jpeg_quality=cfg.jpeg_quality,
+            )
+        res = call_vlm_single(
+            jpg, bldg_id, all_stats[i], cfg, has_facade=has_fac, use_hag_colorbar=(not has_fac and cfg.use_hag_colorbar)
         )
-        res = call_vlm_single(jpg, bldg_id, all_stats[i], cfg, has_facade=has_fac)
         res["id"] = bldg_id
         return bldg_id, res
 

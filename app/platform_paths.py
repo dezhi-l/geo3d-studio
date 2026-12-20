@@ -18,7 +18,7 @@ from typing import Any
 import requests
 
 APP_NAME = "CityDino3D"
-APP_VERSION = "0.9.0-beta"
+APP_VERSION = "0.9.3"
 
 
 def get_user_data_dir(app_name: str = APP_NAME) -> Path:
@@ -36,7 +36,7 @@ def get_user_data_dir(app_name: str = APP_NAME) -> Path:
 
 
 def detect_compute_device() -> dict[str, Any]:
-    """Return sanitized hardware summary (CUDA / MPS / CPU) without leaking customer files."""
+    """Return sanitized hardware summary (CUDA / MPS / CPU) verified by a 10ms Conv2d smoke test."""
     info: dict[str, Any] = {
         "app_version": APP_VERSION,
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
@@ -45,16 +45,11 @@ def detect_compute_device() -> dict[str, Any]:
         "gpu_name": "none",
     }
     try:
-        import torch
-        if torch.cuda.is_available():
-            info["device"] = "cuda"
-            info["gpu_name"] = torch.cuda.get_device_name(0)
-            info["vram_gb"] = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
-        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
-            info["device"] = "mps"
-            info["gpu_name"] = "Apple Silicon MPS"
-    except Exception:
-        pass
+        from pipeline.device_utils import select_safe_device
+        _, dev_info = select_safe_device("auto", verbose=False)
+        info.update(dev_info)
+    except Exception as exc:
+        info["fallback_reason"] = f"probe_import_error: {exc}"
     return info
 
 

@@ -25,15 +25,20 @@ DEFAULT_RELEASE_BASE = os.environ.get(
 ).rstrip("/")
 
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    "ezsp_partition_dales.ckpt": {
+        "display_name": "Stage 1A: EZ-SP 超点划分模型 (官方 DALES 3D 稀疏 CNN)",
+        "required": True,
+        "expected_mb": 0.9,
+    },
+    "ezsp_dales_joint_city_0825.pt": {
+        "display_name": "Stage 1B: EZ-SP 点云语义分割模型 (DALES + City/0825-1 联合微调)",
+        "required": True,
+        "expected_mb": 2.1,
+    },
     "v81_slim_kippi_joint.pt": {
-        "display_name": "v8.1 Slim-KIPPI 高密城/农通用主干 (City + 0825-1)",
+        "display_name": "Stage 2: v8.1 Slim-KIPPI 0.10m 双场主干 (City + 0825-1)",
         "required": True,
         "expected_mb": 79.5,
-    },
-    "spt_modelA_final_9plus4_tin_city_0825.pt": {
-        "display_name": "SPT Model-A 3D 点云语义与地形模型",
-        "required": True,
-        "expected_mb": 5.1,
     },
 }
 

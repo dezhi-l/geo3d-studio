@@ -23,7 +23,7 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install timm pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
       - name: Run unit tests
-        run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
+        run: pytest tests/test_device_utils.py tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
       - name: Build Windows onedir bundle
         run: pyinstaller packaging/citydino3d.spec --noconfirm --clean
       - name: Build Inno Setup Installer (.exe)
@@ -54,7 +54,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch timm pyinstaller fastapi uvicorn httpx requests pillow opencv-python-headless scipy matplotlib shapely geopandas laspy[lazrs] pywebview pytest
       - name: Run unit tests
-        run: pytest tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
+        run: pytest tests/test_device_utils.py tests/test_vlm_reviewer.py tests/test_app_and_gateway.py tests/test_qc_and_height.py -q
       - name: Build macOS .app bundle
         run: pyinstaller packaging/citydino3d.spec --noconfirm --clean
       - name: Package macOS .dmg
@@ -82,7 +82,7 @@ jobs:
           merge-multiple: true
       - name: Attach decoupled model weights & generate manifest.json with SHA256
         run: |
-          for f in weights/v81_slim_kippi_joint.pt weights/spt_modelA_final_9plus4_tin_city_0825.pt; do
+          for f in weights/ezsp_partition_dales.ckpt weights/ezsp_dales_joint_city_0825.pt weights/v81_slim_kippi_joint.pt; do
             [ -f "$f" ] && cp "$f" release_assets/
           done
           python3 - <<'EOF'
@@ -95,7 +95,7 @@ jobs:
                   continue
               h = hashlib.sha256(p.read_bytes()).hexdigest()
               entry = {"sha256": h, "size_mb": round(p.stat().st_size / 1e6, 2)}
-              if p.suffix == ".pt":
+              if p.suffix in (".pt", ".ckpt"):
                   models[p.name] = entry
               else:
                   assets[p.name] = entry

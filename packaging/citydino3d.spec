@@ -29,6 +29,7 @@ hidden = (
         "app.jobs",
         "app.model_manager",
         "app.platform_paths",
+        "pipeline.device_utils",
         "pipeline.kippi_vectorize",
         "pipeline.obj_facade_renderer",
         "pipeline.vlm_reviewer",
@@ -105,7 +106,7 @@ if sys.platform == "darwin":
         name="CityDino3D.app",
         bundle_identifier="com.citydino3d.workbench",
         info_plist={
-            "CFBundleShortVersionString": "0.9.0",
+            "CFBundleShortVersionString": "0.9.3",
             "NSHighResolutionCapable": True,
         },
     )

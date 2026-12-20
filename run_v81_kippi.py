@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 
 from pipeline.config import CACHE_DIR, WEIGHTS_DIR, WORKSPACE_ROOT
+from pipeline.device_utils import select_safe_device
 from pipeline.dual_field_fpn import SlimConvNeXtDualFieldNet, load_dual_field_model, save_dual_field_model
 from pipeline.kippi_vectorize import decode_hysteresis_kippi
 from pipeline.pfn_hisup_3d import RES_M, get_tile_pillars
@@ -144,7 +145,7 @@ def run_v81_pipeline(
     use_rgb: bool = True,
     tta: bool = True,
 ) -> list[Polygon]:
-    dev = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    dev, _ = select_safe_device("auto", verbose=True)
     t0 = time.time()
     p8 = build_or_load_8d_signed_normal_pillars(scene, CACHE_DIR)
     x0, y0 = float(p8["x0"]), float(p8["y0"])

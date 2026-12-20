@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import multiprocessing as mp
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,6 +23,7 @@ import geopandas as gpd
 import laspy
 import numpy as np
 import pgeof
+import psutil
 import torch
 from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
@@ -127,7 +130,83 @@ def load_ezsp_pipeline():
         os.chdir(cwd_bak)
 
 
-def build_or_load_ezsp_pillars(scene: str, tile_m: float = 200.0, overlap_m: float = 20.0) -> Path:
+_EZSP_WORKER_PIPE = None
+
+
+def _init_ezsp_worker(threads_per_worker: int) -> None:
+    global _EZSP_WORKER_PIPE
+    torch.set_num_threads(max(1, int(threads_per_worker)))
+    _EZSP_WORKER_PIPE = load_ezsp_pipeline()
+
+
+def _process_ezsp_tile_worker(args: tuple) -> tuple[int, str | None, int, float]:
+    """Process one overlapping tile in an isolated worker and stream core voxels to disk to bound RAM."""
+    ti, tx0, tx1, ty0, ty1, in_npz, out_npz = args
+    ts = time.time()
+    sub = np.load(in_npz)["xyz"]
+    os.unlink(in_npz)
+    pre_tf, on_dev_tf, ezsp_model = _EZSP_WORKER_PIPE
+    orig = sub.min(0, keepdims=True)
+    data = Data(
+        pos=torch.from_numpy((sub - orig).astype(np.float32)),
+        intensity=torch.zeros(len(sub), dtype=torch.float32),
+    )
+    nag = on_dev_tf(pre_tf(data))
+    with torch.inference_mode():
+        out = ezsp_model(nag)
+    logits = out.logits[0] if isinstance(out.logits, (list, tuple)) else out.logits
+    probs_l1 = torch.softmax(logits, dim=-1).cpu().numpy()
+    sp1 = nag[0].super_index.cpu().numpy()
+    p_gnd = probs_l1[sp1, 0].astype(np.float32)
+    p_veg = probs_l1[sp1, 1].astype(np.float32)
+    p_bldg = probs_l1[sp1, 7].astype(np.float32)
+    vox_pos = nag[0].pos.cpu().numpy().astype(np.float64) + orig
+
+    vp_loc = np.ascontiguousarray((vox_pos - orig).astype(np.float32))
+    tree = cKDTree(vp_loc)
+    dists, nn = tree.query(vp_loc, k=15, workers=2)
+    keep = dists <= 1.5
+    keep[:, :5] = True
+    counts = keep.sum(axis=1).astype(np.uint32)
+    nn_ptr = np.zeros(len(vp_loc) + 1, dtype=np.uint32)
+    np.cumsum(counts, out=nn_ptr[1:])
+    gf = np.nan_to_num(
+        pgeof.compute_features(vp_loc, np.ascontiguousarray(nn[keep].astype(np.uint32)), nn_ptr, k_min=5, verbose=False),
+        0.0,
+    ).astype(np.float32)
+    pca5 = np.stack([
+        np.clip(gf[:, 4], -1.0, 1.0),
+        np.clip(gf[:, 5], -1.0, 1.0),
+        np.clip(np.abs(gf[:, 6]), 0.0, 1.0),
+        np.clip(gf[:, 1], 0.0, 1.0),
+        np.clip(gf[:, 2], 0.0, 1.0),
+    ], axis=1)
+
+    core = (vox_pos[:, 0] >= tx0) & (vox_pos[:, 0] < tx1) & (vox_pos[:, 1] >= ty0) & (vox_pos[:, 1] < ty1)
+    n_core = int(core.sum())
+    if n_core > 0:
+        np.savez(
+            out_npz,
+            pos=vox_pos[core],
+            pb=p_bldg[core],
+            pv=p_veg[core],
+            pg=p_gnd[core],
+            pca5=pca5[core],
+        )
+        return ti, out_npz, n_core, time.time() - ts
+    return ti, None, 0, time.time() - ts
+
+
+def choose_ram_safe_workers(requested: int = 0, per_worker_gb: float = 3.2, reserve_gb: float = 5.0, max_cap: int = 4) -> int:
+    """Compute RAM-bounded EZ-SP worker count so total memory stays strictly safe."""
+    avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+    ram_cap = max(1, int((avail_gb - reserve_gb) // per_worker_gb))
+    cpu_cap = max(1, (os.cpu_count() or 4) // 3)
+    auto_w = min(max_cap, ram_cap, cpu_cap)
+    return auto_w if requested <= 0 else min(requested, ram_cap, max_cap)
+
+
+def build_or_load_ezsp_pillars(scene: str, tile_m: float = 200.0, overlap_m: float = 20.0, ezsp_workers: int = 0) -> Path:
     cache_npz = CACHE_DIR / f"ezsp_pfn8d_{scene}.npz"
     if cache_npz.exists():
         print(f"[Stage 1] Using cached EZ-SP 8D pillars: {cache_npz}", flush=True)
@@ -145,12 +224,13 @@ def build_or_load_ezsp_pillars(scene: str, tile_m: float = 200.0, overlap_m: flo
     xmax, ymax = float(xyz[:, 0].max()), float(xyz[:, 1].max())
     print(f"  Loaded {len(xyz):,} pts | X=[{xmin:.1f},{xmax:.1f}] Y=[{ymin:.1f},{ymax:.1f}] ({time.time()-t0:.1f}s)", flush=True)
 
-    pre_tf, on_dev_tf, ezsp_model = load_ezsp_pipeline()
-
     xs = np.arange(x0, x0 + W * RES_M, tile_m)
     ys = np.arange(y0, y0 + H * RES_M, tile_m)
     tiles = [(tx, min(tx + tile_m, x0 + W * RES_M), ty, min(ty + tile_m, y0 + H * RES_M)) for ty in ys for tx in xs]
-    print(f"  Running tiled EZ-SP ({len(tiles)} tiles of {tile_m:.0f}m + {overlap_m:.0f}m overlap)...", flush=True)
+
+    n_workers = choose_ram_safe_workers(ezsp_workers)
+    avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+    print(f"  Running tiled EZ-SP ({len(tiles)} tiles of {tile_m:.0f}m + {overlap_m:.0f}m overlap | workers={n_workers}, avail_RAM={avail_gb:.1f}GB)...", flush=True)
 
     all_pos: list[np.ndarray] = []
     all_pb: list[np.ndarray] = []
@@ -159,68 +239,102 @@ def build_or_load_ezsp_pillars(scene: str, tile_m: float = 200.0, overlap_m: flo
     all_pca: list[np.ndarray] = []  # [nx, ny, nz, plan, scat]
 
     t_ez = time.time()
-    done_tiles = 0
-    for ti, (tx0, tx1, ty0, ty1) in enumerate(tiles, 1):
-        m = (
-            (xyz[:, 0] >= tx0 - overlap_m) & (xyz[:, 0] < tx1 + overlap_m)
-            & (xyz[:, 1] >= ty0 - overlap_m) & (xyz[:, 1] < ty1 + overlap_m)
-        )
-        sub = xyz[m]
-        if len(sub) < 500:
-            continue
-        ts = time.time()
-        orig = sub.min(0, keepdims=True)
-        data = Data(
-            pos=torch.from_numpy((sub - orig).astype(np.float32)),
-            intensity=torch.zeros(len(sub), dtype=torch.float32),
-        )
-        nag = on_dev_tf(pre_tf(data))
-        with torch.inference_mode():
-            out = ezsp_model(nag)
-        logits = out.logits[0] if isinstance(out.logits, (list, tuple)) else out.logits
-        probs_l1 = torch.softmax(logits, dim=-1).cpu().numpy()
-        sp1 = nag[0].super_index.cpu().numpy()
-        p_gnd = probs_l1[sp1, 0].astype(np.float32)
-        p_veg = probs_l1[sp1, 1].astype(np.float32)
-        p_bldg = probs_l1[sp1, 7].astype(np.float32)
-        vox_pos = nag[0].pos.cpu().numpy().astype(np.float64) + orig
+    if n_workers > 1:
+        with tempfile.TemporaryDirectory(prefix=f"ezsp_{scene}_") as tmp_dir:
+            tmp_p = Path(tmp_dir)
+            tasks = []
+            for ti, (tx0, tx1, ty0, ty1) in enumerate(tiles, 1):
+                m = (
+                    (xyz[:, 0] >= tx0 - overlap_m) & (xyz[:, 0] < tx1 + overlap_m)
+                    & (xyz[:, 1] >= ty0 - overlap_m) & (xyz[:, 1] < ty1 + overlap_m)
+                )
+                sub = xyz[m]
+                if len(sub) < 500:
+                    continue
+                in_f = str(tmp_p / f"in_{ti:03d}.npz")
+                out_f = str(tmp_p / f"out_{ti:03d}.npz")
+                np.savez(in_f, xyz=sub)
+                tasks.append((ti, tx0, tx1, ty0, ty1, in_f, out_f))
+            # Free giant full LAS array BEFORE spawning workers so total RAM stays low!
+            del xyz
+            gc.collect()
+            threads_per = max(1, (os.cpu_count() or 4) // n_workers)
+            ctx = mp.get_context("spawn")
+            done_tiles = 0
+            out_files: list[str] = []
+            with ctx.Pool(processes=n_workers, initializer=_init_ezsp_worker, initargs=(threads_per,)) as pool:
+                for ti, out_f, n_core, dt in pool.imap_unordered(_process_ezsp_tile_worker, tasks):
+                    done_tiles += 1
+                    if out_f is not None:
+                        out_files.append(out_f)
+                    if done_tiles % 4 == 0 or done_tiles == len(tasks):
+                        print(f"    tile {done_tiles:2d}/{len(tasks)} | vox_core={n_core:,} | dt={dt:.1f}s | elapsed={(time.time()-t_ez)/60:.1f}m", flush=True)
+            for out_f in sorted(out_files):
+                d = np.load(out_f)
+                all_pos.append(d["pos"]); all_pb.append(d["pb"]); all_pv.append(d["pv"]); all_pg.append(d["pg"]); all_pca.append(d["pca5"])
+                d.close()
+    else:
+        pre_tf, on_dev_tf, ezsp_model = load_ezsp_pipeline()
+        done_tiles = 0
+        for ti, (tx0, tx1, ty0, ty1) in enumerate(tiles, 1):
+            m = (
+                (xyz[:, 0] >= tx0 - overlap_m) & (xyz[:, 0] < tx1 + overlap_m)
+                & (xyz[:, 1] >= ty0 - overlap_m) & (xyz[:, 1] < ty1 + overlap_m)
+            )
+            sub = xyz[m]
+            if len(sub) < 500:
+                continue
+            ts = time.time()
+            orig = sub.min(0, keepdims=True)
+            data = Data(
+                pos=torch.from_numpy((sub - orig).astype(np.float32)),
+                intensity=torch.zeros(len(sub), dtype=torch.float32),
+            )
+            nag = on_dev_tf(pre_tf(data))
+            with torch.inference_mode():
+                out = ezsp_model(nag)
+            logits = out.logits[0] if isinstance(out.logits, (list, tuple)) else out.logits
+            probs_l1 = torch.softmax(logits, dim=-1).cpu().numpy()
+            sp1 = nag[0].super_index.cpu().numpy()
+            p_gnd = probs_l1[sp1, 0].astype(np.float32)
+            p_veg = probs_l1[sp1, 1].astype(np.float32)
+            p_bldg = probs_l1[sp1, 7].astype(np.float32)
+            vox_pos = nag[0].pos.cpu().numpy().astype(np.float64) + orig
 
-        # Per-tile local 3D PCA on overlapping tile (eliminates seam boundary artifacts)
-        vp_loc = np.ascontiguousarray((vox_pos - orig).astype(np.float32))
-        tree = cKDTree(vp_loc)
-        dists, nn = tree.query(vp_loc, k=15, workers=-1)
-        keep = dists <= 1.5
-        keep[:, :5] = True
-        counts = keep.sum(axis=1).astype(np.uint32)
-        nn_ptr = np.zeros(len(vp_loc) + 1, dtype=np.uint32)
-        np.cumsum(counts, out=nn_ptr[1:])
-        gf = np.nan_to_num(
-            pgeof.compute_features(vp_loc, np.ascontiguousarray(nn[keep].astype(np.uint32)), nn_ptr, k_min=5, verbose=False),
-            0.0,
-        ).astype(np.float32)
-        pca5 = np.stack([
-            np.clip(gf[:, 4], -1.0, 1.0),
-            np.clip(gf[:, 5], -1.0, 1.0),
-            np.clip(np.abs(gf[:, 6]), 0.0, 1.0),
-            np.clip(gf[:, 1], 0.0, 1.0),
-            np.clip(gf[:, 2], 0.0, 1.0),
-        ], axis=1)
+            vp_loc = np.ascontiguousarray((vox_pos - orig).astype(np.float32))
+            tree = cKDTree(vp_loc)
+            dists, nn = tree.query(vp_loc, k=15, workers=-1)
+            keep = dists <= 1.5
+            keep[:, :5] = True
+            counts = keep.sum(axis=1).astype(np.uint32)
+            nn_ptr = np.zeros(len(vp_loc) + 1, dtype=np.uint32)
+            np.cumsum(counts, out=nn_ptr[1:])
+            gf = np.nan_to_num(
+                pgeof.compute_features(vp_loc, np.ascontiguousarray(nn[keep].astype(np.uint32)), nn_ptr, k_min=5, verbose=False),
+                0.0,
+            ).astype(np.float32)
+            pca5 = np.stack([
+                np.clip(gf[:, 4], -1.0, 1.0),
+                np.clip(gf[:, 5], -1.0, 1.0),
+                np.clip(np.abs(gf[:, 6]), 0.0, 1.0),
+                np.clip(gf[:, 1], 0.0, 1.0),
+                np.clip(gf[:, 2], 0.0, 1.0),
+            ], axis=1)
 
-        core = (vox_pos[:, 0] >= tx0) & (vox_pos[:, 0] < tx1) & (vox_pos[:, 1] >= ty0) & (vox_pos[:, 1] < ty1)
-        if core.any():
-            all_pos.append(vox_pos[core])
-            all_pb.append(p_bldg[core])
-            all_pv.append(p_veg[core])
-            all_pg.append(p_gnd[core])
-            all_pca.append(pca5[core])
-        done_tiles += 1
-        del data, nag, out, logits, vp_loc, tree, dists, nn, gf
-        if done_tiles % 4 == 0 or ti == len(tiles):
-            el = time.time() - t_ez
-            print(f"    tile {ti:2d}/{len(tiles)} | vox_core={int(core.sum()):,} | dt={time.time()-ts:.1f}s | elapsed={el/60:.1f}m", flush=True)
-
-    del xyz, pre_tf, on_dev_tf, ezsp_model
-    gc.collect()
+            core = (vox_pos[:, 0] >= tx0) & (vox_pos[:, 0] < tx1) & (vox_pos[:, 1] >= ty0) & (vox_pos[:, 1] < ty1)
+            if core.any():
+                all_pos.append(vox_pos[core])
+                all_pb.append(p_bldg[core])
+                all_pv.append(p_veg[core])
+                all_pg.append(p_gnd[core])
+                all_pca.append(pca5[core])
+            done_tiles += 1
+            del data, nag, out, logits, vp_loc, tree, dists, nn, gf
+            if done_tiles % 4 == 0 or ti == len(tiles):
+                el = time.time() - t_ez
+                print(f"    tile {ti:2d}/{len(tiles)} | vox_core={int(core.sum()):,} | dt={time.time()-ts:.1f}s | elapsed={el/60:.1f}m", flush=True)
+        del xyz, pre_tf, on_dev_tf, ezsp_model
+        gc.collect()
 
     vox_pos = np.concatenate(all_pos, axis=0)
     p_bldg = np.concatenate(all_pb, axis=0)

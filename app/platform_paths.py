@@ -18,7 +18,7 @@ from typing import Any
 import requests
 
 APP_NAME = "CityDino3D"
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.9.4"
 
 
 def get_user_data_dir(app_name: str = APP_NAME) -> Path:

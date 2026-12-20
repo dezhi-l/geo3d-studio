@@ -36,9 +36,14 @@ MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "expected_mb": 2.1,
     },
     "v81_slim_kippi_joint.pt": {
-        "display_name": "Stage 2: v8.1 Slim-KIPPI 0.10m 双场主干 (City + 0825-1)",
+        "display_name": "Stage 2: v8.1 Slim-KIPPI 0.10m 双场主干 (PyTorch, City + 0825-1)",
         "required": True,
         "expected_mb": 79.5,
+    },
+    "v81_slim_kippi_joint.onnx": {
+        "display_name": "Stage 2 (ONNX): v8.1 跨显卡通用推理模型 (DirectML/CUDA/CoreML)",
+        "required": False,
+        "expected_mb": 83.2,
     },
 }
 

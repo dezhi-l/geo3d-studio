@@ -31,18 +31,20 @@ hidden = (
         "app.platform_paths",
         "pipeline.device_utils",
         "pipeline.kippi_vectorize",
+        "pipeline.wall_snap_multilabel",
+        "pipeline.onnx_infer",
         "pipeline.obj_facade_renderer",
         "pipeline.vlm_reviewer",
         "pipeline.qc_and_height",
         "pipeline.dual_field_fpn",
-        "timm",
+        "onnxruntime",
+        "psutil",
         "torch",
     ]
 )
 
 datas = [
     (str(REPO / "app" / "web"), "app/web"),
-    (str(REPO / "pipeline"), "pipeline"),
     (str(REPO / "scripts" / "run_vlm_review.py"), "scripts"),
     (str(REPO / "run_v81_kippi.py"), "."),
 ] + collect_data_files("pyproj") + collect_data_files("shapely")
@@ -53,6 +55,28 @@ excludes = [
     "jupyter",
     "notebook",
     "tkinter",
+    "matplotlib",
+    "mpl_toolkits",
+    "fontTools",
+    "kiwisolver",
+    "contourpy",
+    "sympy",
+    "networkx",
+    "timm",
+    "huggingface_hub",
+    "safetensors",
+    "tensorboard",
+    "triton",
+    "torch.testing",
+    "torch._inductor",
+    "torch.distributed",
+    "torch.onnx",
+    "torch.autograd.profiler",
+    "scipy.tests",
+    "PIL.ImageTk",
+    "unittest",
+    "pydoc",
+    "doctest",
 ]
 
 block_cipher = None
@@ -106,7 +130,7 @@ if sys.platform == "darwin":
         name="CityDino3D.app",
         bundle_identifier="com.citydino3d.workbench",
         info_plist={
-            "CFBundleShortVersionString": "0.9.3",
+            "CFBundleShortVersionString": "0.9.4",
             "NSHighResolutionCapable": True,
         },
     )

@@ -8,7 +8,7 @@
 ;     and are NEVER deleted or overwritten during upgrades.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.0-beta"
+  #define MyAppVersion "0.9.4"
 #endif
 
 #define MyAppName "CityDino3D"
@@ -25,7 +25,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-Compression=lzma2/fast
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
